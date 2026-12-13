@@ -419,6 +419,9 @@ fn run_watcher(
 /// drop only the ones that fail. An error for `dir` itself, or an exhausted
 /// watch limit, is returned to the caller.
 fn watch_tree(watcher: &mut impl Watcher, dir: &Path, skipped: &mut usize) -> notify::Result<()> {
+    // The backend reports failures with absolute paths, so compare like with
+    // like when `dir` comes from a relative watched folder.
+    let dir = &std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let error = match watcher.watch(dir, RecursiveMode::Recursive) {
         Ok(()) => return Ok(()),
         Err(error) => error,
@@ -430,8 +433,18 @@ fn watch_tree(watcher: &mut impl Watcher, dir: &Path, skipped: &mut usize) -> no
     if !failed_below {
         return Err(error);
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // `dir` is watched but its subdirectories cannot be listed.
+            *skipped += 1;
+            crate::say_err!(
+                "[Kensaku Watcher] Skipping directories under {}: {}",
+                dir.display(),
+                error
+            );
+            return Ok(());
+        }
     };
     for entry in entries.flatten() {
         // `file_type` does not follow symlinks, matching the backend's walk.
@@ -1464,6 +1477,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl StopsAtLocked {
         fn walk(&mut self, dir: &Path) -> notify::Result<()> {
+            // Like the real backend, work with absolute paths throughout.
+            let dir = &std::path::absolute(dir).map_err(notify::Error::io)?;
             if dir.ends_with("locked") {
                 let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
                 return Err(notify::Error::io(denied).add_path(dir.to_path_buf()));
@@ -1536,6 +1551,13 @@ mod tests {
         // A root that cannot be watched at all is still an error.
         let locked_root = root.join("b").join("locked");
         assert!(watch_tree(&mut watcher, &locked_root, &mut skipped).is_err());
+        assert_eq!(skipped, 1);
+        // The same holds when the root is given relative to the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative: PathBuf = cwd.ancestors().skip(1).map(|_| "..").collect();
+        relative.push(locked_root.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.exists());
+        assert!(watch_tree(&mut watcher, &relative, &mut skipped).is_err());
         assert_eq!(skipped, 1);
 
         std::fs::remove_dir_all(&root).unwrap();
