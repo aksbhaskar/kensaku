@@ -1452,6 +1452,95 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Stands in for the inotify backend with a fixed visit order: a
+    /// recursive watch registers directories in name order and returns at
+    /// the first one named `locked`.
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct StopsAtLocked {
+        watched: Vec<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl StopsAtLocked {
+        fn walk(&mut self, dir: &Path) -> notify::Result<()> {
+            if dir.ends_with("locked") {
+                let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+                return Err(notify::Error::io(denied).add_path(dir.to_path_buf()));
+            }
+            self.watched.push(dir.to_path_buf());
+            let mut children: Vec<PathBuf> = std::fs::read_dir(dir)?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            children.sort();
+            children.iter().try_for_each(|child| self.walk(child))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Watcher for StopsAtLocked {
+        fn new<F: notify::EventHandler>(_: F, _: Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            self.walk(path)
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directories_after_an_unwatchable_one_are_registered() {
+        let root = temp_dir("fallback");
+        let early = root.join("a").join("nested");
+        let late = root.join("b").join("z").join("nested");
+        for dir in [&early, &late, &root.join("b").join("locked").join("inner")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        // The backend alone stops at `b/locked`, before `b/z` is reached.
+        let mut plain = StopsAtLocked::default();
+        assert!(plain.watch(&root, RecursiveMode::Recursive).is_err());
+        assert!(plain.watched.contains(&early));
+        assert!(!plain.watched.contains(&late));
+
+        let mut watcher = StopsAtLocked::default();
+        let mut skipped = 0;
+        watch_tree(&mut watcher, &root, &mut skipped).expect("the root itself is watchable");
+        assert_eq!(skipped, 1, "only the unwatchable directory is skipped");
+        for dir in [&early, &late] {
+            assert!(
+                watcher.watched.contains(dir),
+                "{} is not watched",
+                dir.display()
+            );
+        }
+        assert!(
+            !watcher
+                .watched
+                .iter()
+                .any(|path| path.starts_with(root.join("b").join("locked"))),
+            "nothing below the unwatchable directory is registered"
+        );
+
+        // A root that cannot be watched at all is still an error.
+        let locked_root = root.join("b").join("locked");
+        assert!(watch_tree(&mut watcher, &locked_root, &mut skipped).is_err());
+        assert_eq!(skipped, 1);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn hidden_entries_survive_rescan_until_skip_hidden_is_enabled() {
         let root = temp_dir("hidden-rescan");
